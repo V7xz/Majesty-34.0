@@ -1,0 +1,364 @@
+-- ========== MAJESTY STORE v8.2.0 - TELEPORT SYSTEM ==========
+-- Jalan Kaki : Moonwalk mode (facing berlawanan) + physics off per step
+-- Kendaraan  : Anchor → PivotTo → zero velocity → Unanchor (anti void)
+-- Fitur baru : Mode selector, setting terpisah, coord preview
+
+local Players          = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local Workspace        = game:GetService("Workspace")
+local TweenService     = game:GetService("TweenService")
+local RunService       = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ========== SAVED LOCATIONS ==========
+local savedLocations = {
+    {name = "NPC Marshmellow", icon = "", x = 510.1238,           y = 3.5872,             z = 596.9278},
+    {name = "Gunstore Tier",   icon = "", x = 1169.678955078125,  y = 3.362133026123047,  z = 139.321533203125},
+    {name = "Dealership",      icon = "", x = 731.5349731445312,  y = 3.7265229225158669, z = 409.34637451171875},
+    {name = "Gunstore Mid",    icon = "", x = 218.72975158691406, y = 3.729841709136963,  z = -156.140625},
+    {name = "Gunstore New",    icon = "", x = -453.7384948730469, y = 3.7371323108673096, z = 343.8177490234375},
+}
+
+-- ========== TELEPORT SETTINGS ==========
+-- Ganti tpMethod = "walk" untuk jalan kaki, "vehicle" untuk kendaraan
+local tpMethod = "walk"
+
+-- Jalan kaki config
+local walkStepSize  = 0.5   -- studs per step  (default 0.5)
+local walkStepDelay = 0.055 -- detik per step  (default 55ms)
+-- Rumus: walkStepSize / walkStepDelay = studs per detik
+-- Contoh: 0.5 / 0.055 = ~9.1 studs/s (optimal, aman dari anti-cheat)
+
+-- Kendaraan config
+local vehStepSize  = 30    -- studs per step  (default 30)
+local vehStepDelay = 0.24  -- detik per step  (default 240ms)
+
+-- Auto loop
+local autoTP_Running = false
+local autoTP_Thread  = nil
+
+-- ========== HELPER: DETEKSI KENDARAAN (3 METHOD) ==========
+local function getVehicleModel()
+    local char     = LocalPlayer.Character
+    if not char then return nil end
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    local hrp      = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+
+    -- Method 1: SeatPart lewat Humanoid
+    if humanoid and humanoid.SeatPart then
+        local model = humanoid.SeatPart:FindFirstAncestorOfClass("Model")
+        if model then return model end
+    end
+
+    -- Method 2: Parent HRP bukan character sendiri
+    local parent = hrp.Parent
+    while parent and parent ~= Workspace do
+        if parent:IsA("Model") and parent ~= char then
+            return parent
+        end
+        parent = parent.Parent
+    end
+
+    -- Method 3: Scan VehicleSeat / Seat terdekat (radius 8 studs)
+    for _, obj in pairs(Workspace:GetDescendants()) do
+        if obj:IsA("VehicleSeat") or obj:IsA("Seat") then
+            if (obj.Position - hrp.Position).Magnitude < 8 then
+                local model = obj:FindFirstAncestorOfClass("Model")
+                if model then return model end
+            end
+        end
+    end
+
+    return nil
+end
+
+-- ========== TELEPORT: JALAN KAKI (MOONWALK) ==========
+-- Teknik moonwalk:
+--   1. Hitung arah dari posisi saat ini ke target
+--   2. Putar HRP menghadap BERLAWANAN arah tujuan
+--      → server melihat player "berjalan mundur" = gerakan normal
+--   3. Matikan physics (HumanoidStateType.Physics) agar tidak jatuh
+--   4. Set HRP.CFrame langsung per step (tembus tembok, tidak ada collision)
+--   5. Nyalakan kembali physics setelah sampai
+local function doTeleportWalk(targetCFrame)
+    local char     = LocalPlayer.Character
+    if not char then return false end
+    local hrp      = char:FindFirstChild("HumanoidRootPart")
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if not hrp or not humanoid then return false end
+
+    local startPos  = hrp.Position
+    local endPos    = targetCFrame.Position
+    local totalDist = (endPos - startPos).Magnitude
+
+    -- Kalau sudah dekat, langsung teleport
+    if totalDist < walkStepSize then
+        humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+        task.wait(0.05)
+        hrp.AssemblyLinearVelocity  = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        hrp.CFrame = targetCFrame
+        task.wait(0.1)
+        humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+        return true
+    end
+
+    local steps = math.ceil(totalDist / walkStepSize)
+
+    -- Matikan physics sebelum mulai bergerak
+    humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+    task.wait(0.05)
+
+    for i = 1, steps do
+        -- Cek kalau character ganti (respawn)
+        if LocalPlayer.Character ~= char then break end
+
+        local alpha   = i / steps
+        local lerpPos = startPos:Lerp(endPos, alpha)
+
+        -- Arah ke tujuan dari posisi saat ini
+        local toTarget = (endPos - lerpPos)
+        local dirXZ    = Vector3.new(toTarget.X, 0, toTarget.Z)
+
+        -- MOONWALK: hadap BERLAWANAN (tanda minus pada lookDir)
+        -- Server melihat LookVector menjauh dari target = jalan mundur
+        local lookDir
+        if dirXZ.Magnitude > 0.01 then
+            lookDir = -dirXZ.Unit  -- berlawanan arah tujuan
+        else
+            lookDir = hrp.CFrame.LookVector
+        end
+
+        -- Zero velocity sebelum pindah (cegah velocity anomaly)
+        hrp.AssemblyLinearVelocity  = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+
+        -- Pindahkan HRP langsung (bypass collision = tembus tembok)
+        hrp.CFrame = CFrame.new(lerpPos) * CFrame.fromMatrix(
+            Vector3.zero,
+            lookDir:Cross(Vector3.new(0, 1, 0)).Unit,
+            Vector3.new(0, 1, 0),
+            -lookDir
+        )
+
+        task.wait(walkStepDelay)
+    end
+
+    -- Final position tepat di target, hadap normal
+    if LocalPlayer.Character == char then
+        hrp.AssemblyLinearVelocity  = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        hrp.CFrame = targetCFrame
+        task.wait(0.1)
+        -- Nyalakan kembali physics
+        humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+    end
+
+    return true
+end
+
+-- ========== TELEPORT: KENDARAAN (ANTI VOID) ==========
+-- Teknik anti-void:
+--   1. Anchor SEMUA BasePart kendaraan + character sebelum bergerak
+--   2. Zero velocity semua part
+--   3. Simpan offset HRP ke pivot kendaraan di awal (agar tidak terpisah)
+--   4. PivotTo bertahap (step kecil)
+--   5. Zero velocity lagi setelah tiap step
+--   6. Unanchor semua part setelah sampai
+--   7. Zero velocity sekali lagi setelah unanchor
+local function doTeleportVehicle(targetCFrame)
+    local char     = LocalPlayer.Character
+    if not char then return false end
+    local hrp      = char:FindFirstChild("HumanoidRootPart")
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if not hrp then return false end
+
+    local vehicleModel = getVehicleModel()
+
+    -- Kalau tidak di kendaraan, fallback ke jalan kaki
+    if not vehicleModel then
+        warn("[TP] Tidak di kendaraan, fallback ke moonwalk")
+        return doTeleportWalk(targetCFrame)
+    end
+
+    -- Kumpulkan semua BasePart kendaraan + character
+    local allParts = {}
+    for _, p in pairs(vehicleModel:GetDescendants()) do
+        if p:IsA("BasePart") then table.insert(allParts, p) end
+    end
+    for _, p in pairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then table.insert(allParts, p) end
+    end
+
+    -- STEP 1: Anchor semua + zero velocity
+    for _, p in pairs(allParts) do
+        p.Anchored = true
+        p.AssemblyLinearVelocity  = Vector3.zero
+        p.AssemblyAngularVelocity = Vector3.zero
+    end
+    task.wait(0.1)
+
+    -- STEP 2: Simpan offset HRP → pivot kendaraan (agar tidak terpisah)
+    local pivotStart = vehicleModel:GetPivot()
+    local pivotToHRP = pivotStart:ToObjectSpace(hrp.CFrame)
+
+    -- STEP 3: Hitung langkah
+    local startPos  = pivotStart.Position
+    local endPos    = targetCFrame.Position
+    local totalDist = (endPos - startPos).Magnitude
+    local steps     = math.max(1, math.ceil(totalDist / vehStepSize))
+    local rotFinal  = targetCFrame - targetCFrame.Position -- rotasi saja
+
+    for i = 1, steps do
+        local alpha   = i / steps
+        local lerpPos = startPos:Lerp(endPos, alpha)
+        local stepCF  = CFrame.new(lerpPos) * rotFinal
+
+        -- PivotTo dengan offset yang sudah disimpan
+        vehicleModel:PivotTo(stepCF * pivotToHRP:Inverse())
+
+        -- Zero velocity tiap step (cegah mobil melayang/void)
+        for _, p in pairs(allParts) do
+            p.AssemblyLinearVelocity  = Vector3.zero
+            p.AssemblyAngularVelocity = Vector3.zero
+        end
+
+        task.wait(vehStepDelay)
+    end
+
+    -- STEP 4: Posisi akhir tepat
+    vehicleModel:PivotTo((CFrame.new(endPos) * rotFinal) * pivotToHRP:Inverse())
+    task.wait(0.15)
+
+    -- STEP 5: Unanchor semua part
+    for _, p in pairs(allParts) do
+        p.Anchored = false
+    end
+    task.wait(0.1)
+
+    -- STEP 6: Zero velocity terakhir setelah unanchor
+    for _, p in pairs(allParts) do
+        p.AssemblyLinearVelocity  = Vector3.zero
+        p.AssemblyAngularVelocity = Vector3.zero
+    end
+
+    return true
+end
+
+-- ========== FUNGSI UTAMA TELEPORT ==========
+-- Otomatis pilih metode berdasarkan tpMethod
+local function doTeleport(targetCFrame)
+    if tpMethod == "vehicle" then
+        return doTeleportVehicle(targetCFrame)
+    else
+        return doTeleportWalk(targetCFrame)
+    end
+end
+
+-- ========== TOMBOL LOKASI (CONTOH PAKAI DI GUI) ==========
+--[[
+for i, loc in ipairs(savedLocations) do
+    locBtn.MouseButton1Click:Connect(function()
+        local l = savedLocations[i]
+        tpStatusValue.Text = "TELEPORTING..."
+        task.spawn(function()
+            doTeleport(CFrame.new(l.x, l.y + 3, l.z))
+            tpStatusValue.Text = "ARRIVED"
+            task.wait(2)
+            tpStatusValue.Text = "STANDBY"
+        end)
+    end)
+end
+--]]
+
+-- ========== AUTO LOOP TELEPORT ==========
+local function startAutoLoop(statusLabel, loopLabel)
+    autoTP_Running = true
+    autoTP_Thread = task.spawn(function()
+        while autoTP_Running do
+            if statusLabel then statusLabel.Text = "TELEPORTING" end
+            if loopLabel   then loopLabel.Text   = "LOOPING"     end
+
+            doTeleport(CFrame.new(
+                savedLocations[1].x,
+                savedLocations[1].y + 3,
+                savedLocations[1].z
+            ))
+
+            if statusLabel then statusLabel.Text = "ARRIVED" end
+
+            -- Countdown 30 detik
+            for i = 30, 1, -1 do
+                if not autoTP_Running then break end
+                if loopLabel then loopLabel.Text = "Next: " .. i .. "s" end
+                task.wait(1)
+            end
+        end
+
+        if loopLabel   then loopLabel.Text   = "ONCE"    end
+        if statusLabel then statusLabel.Text = "STANDBY" end
+    end)
+end
+
+local function stopAutoLoop(statusLabel, loopLabel)
+    autoTP_Running = false
+    if statusLabel then statusLabel.Text = "STANDBY" end
+    if loopLabel   then loopLabel.Text   = "ONCE"    end
+end
+
+-- ========== TELEPORT KE PLAYER ==========
+local function teleportToPlayer(targetPlayer, statusLabel)
+    local tgt = targetPlayer.Character
+              and targetPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not tgt then return end
+
+    if statusLabel then statusLabel.Text = "TP → " .. targetPlayer.Name end
+    task.spawn(function()
+        doTeleport(tgt.CFrame + Vector3.new(2, 0, 0))
+        if statusLabel then
+            statusLabel.Text = "ARRIVED"
+            task.wait(2)
+            statusLabel.Text = "STANDBY"
+        end
+    end)
+end
+
+-- ========== UBAH METHOD DARI GUI (MODE SELECTOR) ==========
+--[[
+walkBtn.MouseButton1Click:Connect(function()
+    tpMethod = "walk"
+    -- update UI label, tag lokasi, dll
+end)
+
+vehicleBtn.MouseButton1Click:Connect(function()
+    tpMethod = "vehicle"
+    -- update UI label, tag lokasi, dll
+end)
+--]]
+
+-- ========== UBAH STEP SIZE & DELAY DARI SLIDER ==========
+--[[
+-- Walk sliders:
+walkStepSlider.OnChange = function(v)
+    walkStepSize = v          -- 0.1 - 5.0 studs
+end
+walkDelaySlider.OnChange = function(v)
+    walkStepDelay = v / 1000  -- konversi ms → detik
+end
+
+-- Vehicle sliders:
+vehStepSlider.OnChange = function(v)
+    vehStepSize = v           -- 5 - 100 studs
+end
+vehDelaySlider.OnChange = function(v)
+    vehStepDelay = v / 1000   -- konversi ms → detik
+end
+--]]
+
+print("=== MAJESTY STORE v8.2.0 - TP SYSTEM LOADED ===")
+print("Mode aktif : " .. tpMethod)
+print("Walk       : " .. walkStepSize .. " studs / " .. (walkStepDelay * 1000) .. "ms per step")
+print("Vehicle    : " .. vehStepSize  .. " studs / " .. (vehStepDelay  * 1000) .. "ms per step")
+print("discord.gg/VPeZbhCz8M")
